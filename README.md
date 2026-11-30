@@ -9,17 +9,26 @@ ze zdjecia RGB-D z gory (Nutrition5k, kamera `realsense_overhead`).
 
 ```
 nutrition5k/          wspolny kod danych
-  helpers.py            metadane, splity, wczytywanie obrazow
+  config.py             sciezki (data/, runs/, cache) i stale (ImageNet, nazwy celow, kcal/g)
+  helpers.py            metadane, splity, wczytywanie obrazow, budowa probek
+  datamodule.py         bazowy DataModule (train/val/test) + wczytywanie pary RGB-D
   rgb_datamodule.py     RGB -> makro (Lightning)
   depth_datamodule.py   RGB -> depth (Lightning)
   rgbd_macros_datamodule.py  RGB + depth -> makro (Lightning, uzywany przez baseline)
 baseline/             zamrozony DINOv3 ViT-S + glowice MLP / CNN / Transformer
+  common.py             wspolne argumenty CLI + trening -> test -> eksport wag
   best/                 wyeksportowane wagi glowic
   dashboard/            podglad treningu na zywo
   evaluate.py           ocena wszystkich glowic na pelnym tescie
 sota/                 fine-tuning DINOv3 ViT-B z fuzja RGB-D (najlepszy model)
-scripts/              pobieranie danych, instalacja torch pod AMD
-docs/                 sklad grupy, tematy
+  build_cache.py        jednorazowe dekodowanie zbioru do .npy
+  data.py               dane w RAM + augmentacje na GPU
+  model.py              NutritionNet (RGB-D ViT + glowica)
+  train.py              trening / ewaluacja z TTA
+  ensemble.py           usrednianie predykcji kilku runow
+  depth_from_rgb.py     mapa glebi przewidywana z samego RGB (ablacja glebi)
+scripts/              pobieranie danych, instalacja torch pod AMD, wykresy
+docs/                 sklad grupy, zasady GPU (gpu.md), wyniki ablacji glebi
 data/                 dane Nutrition5k (poza gitem)
 runs/                 checkpointy, logi, wyniki treningow (poza gitem)
 ```
@@ -97,3 +106,16 @@ python baseline/evaluate.py
 Baseline byl trenowany na ok. 310 daniach (tyle bylo lokalnie), `sota` na pelnym zbiorze (2494 dan).
 Liczby SOTA z literatury sa przyblizone (preprinty / zrodla wtorne, mozliwe inne splity).
 Walidacja (259 dan) wychodzi ~4 pp lepiej niz test, wiec do strojenia jest optymistyczna.
+
+## Czy glebia pomaga? ([docs/ablacja_glebi.md](docs/ablacja_glebi.md))
+
+| wariant (test, % MAE) | kcal | masa | sr. 5 celow |
+|---|---|---|---|
+| tylko RGB | 16.0 | 10.9 | 18.76 |
+| RGB + glebia z sensora | **15.1** | **10.0** | **18.53** |
+| RGB + glebia przewidziana z RGB | 16.4 | 11.3 | 19.47 |
+
+Glebia z sensora pomaga tylko przy kaloriach i masie (~1 pp), przy makroskladnikach wcale. Glebie da sie
+przewidziec z RGB (~0,55 cm bledu, korelacja objetosci 0,92), ale jako wejscie pogarsza wynik.
+
+![Blad na tescie](docs/img/ablacja_glebi/test_mae.png)
