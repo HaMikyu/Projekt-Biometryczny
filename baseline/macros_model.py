@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from baseline.dinov3_backbone import DEFAULT_MODEL_NAME, FrozenDinov3
 from baseline.heads import DepthEncoder, build_macros_head
+from nutrition5k.config import TARGET_NAMES
 
 
 class MacrosLitModule(L.LightningModule):
@@ -23,7 +24,7 @@ class MacrosLitModule(L.LightningModule):
         weight_decay: float = 1e-4,
         dino_model_id: str = DEFAULT_MODEL_NAME,
         dino_local_dir: str | None = None,
-        local_files_only: bool = False,
+        local_files_only: bool = False,  # unused; kept so saved hyper_parameters still load
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -34,11 +35,7 @@ class MacrosLitModule(L.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
 
-        self.backbone = FrozenDinov3(
-            model_name=dino_model_id,
-            local_dir=dino_local_dir,
-            local_files_only=local_files_only,
-        )
+        self.backbone = FrozenDinov3(model_name=dino_model_id, local_dir=dino_local_dir)
         self.depth_encoder = DepthEncoder(out_dim=depth_dim)
         self.head = build_macros_head(
             name=head,
@@ -56,9 +53,6 @@ class MacrosLitModule(L.LightningModule):
 
     def _values_to_bins(self, y: torch.Tensor) -> torch.Tensor:
         return (y / self.bin_size).long().clamp(0, self.num_classes - 1)
-
-    def _bins_to_values(self, bins: torch.Tensor) -> torch.Tensor:
-        return bins.float() * self.bin_size + self.bin_size * 0.5
 
     def _logits_to_values(self, logits: torch.Tensor) -> torch.Tensor:
         probs = torch.softmax(logits, dim=-1)
@@ -88,7 +82,7 @@ class MacrosLitModule(L.LightningModule):
         mae = (pred - targets).abs().mean()
         self.log(f"{stage}_loss", loss, prog_bar=True, on_step=False, on_epoch=True)
         self.log(f"{stage}_mae", mae, prog_bar=True, on_step=False, on_epoch=True)
-        for i, name in enumerate(["fat", "carb", "protein"][: self.num_outputs]):
+        for i, name in enumerate(TARGET_NAMES[2:][: self.num_outputs]):  # fat, carb, protein
             self.log(
                 f"{stage}_mae_{name}",
                 (pred[:, i] - targets[:, i]).abs().mean(),

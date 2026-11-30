@@ -15,15 +15,11 @@ class DepthLitModule(L.LightningModule):
         weight_decay: float = 1e-4,
         dino_model_id: str = DEFAULT_MODEL_NAME,
         dino_local_dir: str | None = None,
-        local_files_only: bool = False,
+        local_files_only: bool = False,  # unused; kept so saved hyper_parameters still load
     ):
         super().__init__()
         self.save_hyperparameters()
-        self.backbone = FrozenDinov3(
-            model_name=dino_model_id,
-            local_dir=dino_local_dir,
-            local_files_only=local_files_only,
-        )
+        self.backbone = FrozenDinov3(model_name=dino_model_id, local_dir=dino_local_dir)
         self.head = DepthHead(self.backbone.embed_dim)
         self.lr = lr
         self.weight_decay = weight_decay

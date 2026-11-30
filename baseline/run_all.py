@@ -5,8 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-TRAIN_DIR = Path(__file__).resolve().parent
+BASELINE_DIR = Path(__file__).resolve().parent
+ROOT = BASELINE_DIR.parent
 
 
 def parse_args():
@@ -16,7 +16,6 @@ def parse_args():
     p.add_argument("--max-epochs-macros", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--dino-local-dir", type=str, default=None)
-    p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--accelerator", type=str, default="auto")
     p.add_argument("--devices", type=str, default="auto")
     p.add_argument("--precision", type=str, default="32-true")
@@ -43,14 +42,12 @@ def main():
     ]
     if args.dino_local_dir:
         common += ["--dino-local-dir", args.dino_local_dir]
-    if args.local_files_only:
-        common += ["--local-files-only"]
 
     if not args.skip_depth:
         run(
             [
                 py,
-                str(TRAIN_DIR / "train_depth.py"),
+                str(BASELINE_DIR / "train_depth.py"),
                 "--max-epochs",
                 str(args.max_epochs_depth),
                 *common,
@@ -72,7 +69,7 @@ def main():
     for head, task, bin_size in macros_grid:
         cmd = [
             py,
-            str(TRAIN_DIR / "train_macros.py"),
+            str(BASELINE_DIR / "train_macros.py"),
             "--head",
             head,
             "--task",

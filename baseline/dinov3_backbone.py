@@ -15,30 +15,22 @@ class FrozenDinov3(nn.Module):
         self,
         model_name: str = DEFAULT_MODEL_NAME,
         local_dir: str | None = None,
-        local_files_only: bool = False,
         pretrained: bool = True,
     ):
+        """local_dir: optional path to a local DINOv3 checkpoint used instead of downloading."""
         super().__init__()
         import timm
 
-        del local_files_only
+        self.model = timm.create_model(
+            model_name,
+            pretrained=pretrained and not local_dir,
+            num_classes=0,
+            dynamic_img_size=True,
+        )
         if local_dir:
-            self.model = timm.create_model(
-                model_name,
-                pretrained=False,
-                num_classes=0,
-                dynamic_img_size=True,
-            )
             blob = torch.load(local_dir, map_location="cpu", weights_only=False)
             state = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
             self.model.load_state_dict(state, strict=False)
-        else:
-            self.model = timm.create_model(
-                model_name,
-                pretrained=pretrained,
-                num_classes=0,
-                dynamic_img_size=True,
-            )
 
         for p in self.model.parameters():
             p.requires_grad = False

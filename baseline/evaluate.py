@@ -10,16 +10,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from torch.utils.data import DataLoader  # noqa: E402
 
+from baseline.common import BEST_DIR  # noqa: E402
 from baseline.macros_model import MacrosLitModule  # noqa: E402
-from baseline.paths import BEST_DIR  # noqa: E402
+from nutrition5k import gpu  # noqa: E402
+from nutrition5k.config import KCAL_PER_GRAM  # noqa: E402
 from nutrition5k.rgbd_macros_datamodule import Nutrition5kRgbDepthMacrosDataModule  # noqa: E402
 
 
@@ -42,9 +42,10 @@ def main():
         for img, depth, _, _ in batches:
             out = m(img.to(dev), depth.to(dev))
             preds.append((out if m.task == "regression" else m._logits_to_values(out)).cpu())
+            gpu.tick()
         p = torch.cat(preds).numpy()
         pct = 100 * np.abs(p - y).mean(0) / y.mean(0)
-        kcal_pct = 100 * np.abs((p * [9, 4, 4]).sum(1) - kcal).mean() / kcal.mean()
+        kcal_pct = 100 * np.abs((p * KCAL_PER_GRAM).sum(1) - kcal).mean() / kcal.mean()
         name = f.stem.replace("macros_", "")
         print(f"{name:<42}{kcal_pct:>7.1f}%" + "".join(f"{v:>7.1f}%" for v in pct) + f"{pct.mean():>7.1f}%")
     print("\n* kcal derived as 9*fat + 4*carb + 4*protein (heads do not predict kcal/mass)")

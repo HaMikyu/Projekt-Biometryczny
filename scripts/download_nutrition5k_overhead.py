@@ -17,8 +17,11 @@ KEEP = {"rgb.png", "depth_raw.png"}
 EXTRA = [
     "nutrition5k_dataset/dish_ids/splits/rgb_train_ids.txt",
     "nutrition5k_dataset/dish_ids/splits/rgb_test_ids.txt",
+    "nutrition5k_dataset/dish_ids/splits/depth_train_ids.txt",
+    "nutrition5k_dataset/dish_ids/splits/depth_test_ids.txt",
     "nutrition5k_dataset/metadata/dish_metadata_cafe1.csv",
     "nutrition5k_dataset/metadata/dish_metadata_cafe2.csv",
+    "nutrition5k_dataset/metadata/ingredients_metadata.csv",
 ]
 
 

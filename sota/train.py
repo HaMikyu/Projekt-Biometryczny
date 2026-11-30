@@ -13,9 +13,7 @@ import argparse
 import copy
 import json
 import math
-import queue
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -26,17 +24,16 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from sota.model import NutritionNet, param_groups  # noqa: E402
+from nutrition5k import gpu  # noqa: E402
+from nutrition5k.config import KCAL_PER_GRAM, RUNS_DIR, TARGET_NAMES  # noqa: E402
+from sota.data import Data, gpu_augment, hw, prefetch, to_gpu  # noqa: E402
+from sota.model import INGR_SCALE_G, NutritionNet, param_groups  # noqa: E402
 
-CACHE = ROOT / "data" / "nutrition5k" / "cache"
-RUNS = ROOT / "runs"
-NAMES = ["kcal", "mass", "fat", "carb", "protein"]
+NAMES = list(TARGET_NAMES)
 # Nutrition5k paper (Thames et al., CVPR 2021), overhead RGB-D direct prediction, % MAE
 PAPER_RGBD_PCT = {"kcal": 18.8, "mass": 18.9, "fat": 18.1, "carb": 23.8, "protein": 20.9}
 # Ingredient-Guided RGB-D Fusion Network (2024), reported PMAE - recent published RGB-D SOTA
 SOTA_RGBD_PCT = {"kcal": 12.2, "mass": 9.4, "fat": 19.1, "carb": 18.3, "protein": 16.0}
-MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
-STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
 
 def parse_args():
@@ -47,7 +44,8 @@ def parse_args():
     p.add_argument("--input-size", default="336x448", help="HxW fed to the ViT (multiple of 16)")
     p.add_argument("--epochs", type=int, default=40)
     p.add_argument("--batch-size", type=int, default=16, help="effective batch (per optimizer step)")
-    p.add_argument("--accum", type=int, default=1, help="split each batch into N micro-batches (VRAM)")
+    p.add_argument("--accum", type=int, default=2,
+                   help="split each batch into N micro-batches (VRAM limit, docs/gpu.md)")
     p.add_argument("--lr", type=float, default=6e-5, help="LR of the last ViT block")
     p.add_argument("--head-lr", type=float, default=1e-3)
     p.add_argument("--layer-decay", type=float, default=0.8)
@@ -59,6 +57,8 @@ def parse_args():
     p.add_argument("--consistency", type=float, default=0.1, help="weight of kcal ~ 9f+4c+4p loss")
     p.add_argument("--max-kcal", type=float, default=3000.0, help="drop label outliers from TRAIN only")
     p.add_argument("--no-depth", action="store_true")
+    p.add_argument("--depth-source", choices=["real", "pred"], default="real",
+                   help="pred: height maps predicted from RGB by sota/depth_from_rgb.py")
     p.add_argument("--ingr", action="store_true",
                    help="add the ingredient-grams head (aux; on the test split it did not help)")
     p.add_argument("--ingr-w", type=float, default=0.05, help="weight of per-ingredient grams loss")
@@ -70,110 +70,6 @@ def parse_args():
     p.add_argument("--ckpt", default=None)
     p.add_argument("--limit-steps", type=int, default=0, help="debug: stop epoch after N steps")
     return p.parse_args()
-
-
-def hw(s: str):
-    h, w = s.lower().split("x")
-    return int(h), int(w)
-
-
-# ----------------------------------------------------------------------------- data
-class Data:
-    def __init__(self, cache_size: str):
-        meta = np.load(CACHE / "meta.npz")
-        self.ids = meta["dish_ids"]
-        self.y = meta["targets"].astype(np.float32)
-        self.split = meta["split"]
-        self.ingr = meta["ingr_mass"].astype(np.float32)
-        self.density = meta["ingr_density"].astype(np.float32)
-        self.rgb = np.load(CACHE / f"rgb_{cache_size}.npy", mmap_mode="r")
-        self.hgt = np.load(CACHE / f"height_{cache_size}.npy", mmap_mode="r")
-        # pull into RAM once (3 GB) - way faster than mmap random access
-        t = time.time()
-        self.rgb = np.ascontiguousarray(self.rgb)
-        self.hgt = np.ascontiguousarray(self.hgt)
-        print(f"cache loaded in {time.time() - t:.1f}s: {len(self.ids)} dishes")
-
-    def batch(self, idx: np.ndarray):
-        idx = np.sort(idx)
-        rgb = torch.from_numpy(self.rgb[idx]).pin_memory()
-        hgt = torch.from_numpy(self.hgt[idx]).pin_memory()
-        y = torch.from_numpy(self.y[idx]).pin_memory()
-        g = torch.from_numpy(self.ingr[idx]).pin_memory()
-        return rgb, hgt, y, g, idx
-
-
-def prefetch(data: Data, batches, depth: int = 3):
-    """Background thread that slices + pins batches while the GPU works."""
-    q: queue.Queue = queue.Queue(depth)
-
-    def worker():
-        for b in batches:
-            q.put(data.batch(b))
-        q.put(None)
-
-    threading.Thread(target=worker, daemon=True).start()
-    while (item := q.get()) is not None:
-        yield item
-
-
-def to_gpu(rgb_u8, hgt_f16, dev):
-    rgb = rgb_u8.to(dev, non_blocking=True).permute(0, 3, 1, 2).float().div_(255)
-    h = hgt_f16.to(dev, non_blocking=True).float().unsqueeze(1)
-    valid = torch.isfinite(h).float()
-    h = torch.nan_to_num(h, nan=0.0)
-    return rgb, h, valid
-
-
-def gpu_augment(rgb, h, valid, out_hw, train: bool, flip: tuple[bool, bool] = (False, False)):
-    """Crop to out_hw with random translation/rotation/flips (train) or center crop (eval).
-
-    No scale jitter on purpose: the camera is fixed, apparent size == portion size.
-    """
-    b, _, H, W = rgb.shape
-    oh, ow = out_hw
-    dev = rgb.device
-    sx, sy = ow / W, oh / H
-    if train:
-        ang = (torch.rand(b, device=dev) * 2 - 1) * math.radians(12)
-        tx = (torch.rand(b, device=dev) * 2 - 1) * (1 - sx)
-        ty = (torch.rand(b, device=dev) * 2 - 1) * (1 - sy)
-        fx = torch.where(torch.rand(b, device=dev) < 0.5, -1.0, 1.0)
-        fy = torch.where(torch.rand(b, device=dev) < 0.5, -1.0, 1.0)
-    else:
-        ang = torch.zeros(b, device=dev)
-        tx = ty = torch.zeros(b, device=dev)
-        fx = torch.full((b,), -1.0 if flip[0] else 1.0, device=dev)
-        fy = torch.full((b,), -1.0 if flip[1] else 1.0, device=dev)
-    cos, sin = torch.cos(ang), torch.sin(ang)
-    # rotation in pixel space (aspect-correct), expressed in normalised coords
-    ar = W / H
-    theta = torch.zeros(b, 2, 3, device=dev)
-    theta[:, 0, 0] = cos * sx * fx
-    theta[:, 0, 1] = -sin * sy / ar * fy
-    theta[:, 1, 0] = sin * sx * ar * fx
-    theta[:, 1, 1] = cos * sy * fy
-    theta[:, 0, 2] = tx
-    theta[:, 1, 2] = ty
-    grid = F.affine_grid(theta, (b, 1, oh, ow), align_corners=False)
-    rgb = F.grid_sample(rgb, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
-    hv = F.grid_sample(torch.cat([h * valid, valid], 1), grid, mode="bilinear",
-                       padding_mode="zeros", align_corners=False)
-    valid = (hv[:, 1:] > 0.5).float()
-    h = hv[:, :1] / hv[:, 1:].clamp(min=1e-6) * valid
-
-    if train:  # photometric jitter
-        br = 1 + (torch.rand(b, 1, 1, 1, device=dev) * 2 - 1) * 0.2
-        co = 1 + (torch.rand(b, 1, 1, 1, device=dev) * 2 - 1) * 0.2
-        sa = 1 + (torch.rand(b, 1, 1, 1, device=dev) * 2 - 1) * 0.2
-        rgb = rgb * br
-        m = rgb.mean((1, 2, 3), keepdim=True)
-        rgb = (rgb - m) * co + m
-        g = rgb.mean(1, keepdim=True)
-        rgb = ((rgb - g) * sa + g).clamp(0, 1)
-        h = h + torch.randn(b, 1, 1, 1, device=dev) * 0.2 * valid  # table-level jitter (cm)
-    rgb = (rgb - MEAN.to(dev)) / STD.to(dev)
-    return rgb, h, valid
 
 
 # ----------------------------------------------------------------------------- utils
@@ -210,6 +106,7 @@ def predict(model, data: Data, idx, args, dev, tta=True):
                 acc = acc + model(rgb, h, v)
         preds.append(acc / len(flips))
         order.append(bidx)
+        gpu.tick()
     return torch.cat(preds).cpu().numpy(), np.concatenate(order)
 
 
@@ -239,6 +136,29 @@ def mean_pct(m):
     return float(np.mean([m[n]["pct"] for n in NAMES]))
 
 
+class Wrapped(torch.nn.Module):
+    """NutritionNet -> [B, 2, 5] in kcal / grams: (direct head, totals from ingredient grams).
+
+    Without an ingredient head both slots hold the direct prediction.
+    """
+
+    def __init__(self, m, y_mean, y_std, density):
+        super().__init__()
+        self.m = m
+        self.y_mean, self.y_std, self.density = y_mean, y_std, density
+
+    def forward(self, *a):
+        direct, grams = self.m(*a)
+        direct = direct.float() * self.y_std + self.y_mean
+        derived = grams @ self.density if grams is not None else direct
+        return torch.stack([direct, derived], 1)
+
+
+def save_checkpoint(path, model, y_mean, y_std, args, epoch):
+    torch.save({"model": model.state_dict(), "y_mean": y_mean.cpu().numpy(),
+                "y_std": y_std.cpu().numpy(), "args": vars(args), "epoch": epoch}, path)
+
+
 def load_checkpoint(path):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     sd = ck["model"]
@@ -259,17 +179,17 @@ def main():
     torch.backends.cudnn.benchmark = True
     dev = torch.device("cuda")
 
-    run_dir = RUNS / args.name
+    run_dir = RUNS_DIR / args.name
     ck = None
     if args.eval_only:  # model/data settings come from the checkpoint, not the CLI
         ck = load_checkpoint(args.ckpt or run_dir / "best.pt")
-        for k in ("backbone", "cache_size", "input_size", "no_depth"):
+        for k in ("backbone", "cache_size", "input_size", "no_depth", "depth_source"):
             if k in ck["args"]:
                 setattr(args, k, ck["args"][k])
         args.ingr = "ingr.weight" in ck["model"]
         args.head_hidden = ck["model"]["trunk.1.weight"].shape[0]
     run_dir.mkdir(parents=True, exist_ok=True)
-    data = Data(args.cache_size)
+    data = Data(args.cache_size, height_kind="height_pred" if args.depth_source == "pred" else "height")
 
     tr = np.where(data.split == 0)[0]
     va = np.where(data.split == 1)[0]
@@ -293,22 +213,11 @@ def main():
     def denorm(o):
         return o * y_std + y_mean
 
-    class Wrapped(torch.nn.Module):  # -> [B, 2, 5] in kcal / grams: (direct, from ingredients)
-        def __init__(self, m):
-            super().__init__()
-            self.m = m
-
-        def forward(self, *a):
-            direct, grams = self.m(*a)
-            direct = denorm(direct.float())
-            derived = grams @ density if grams is not None else direct
-            return torch.stack([direct, derived], 1)
-
     if args.eval_only:
         model.load_state_dict(ck["model"])
         y_mean.copy_(torch.tensor(ck["y_mean"]))
         y_std.copy_(torch.tensor(ck["y_std"]))
-        evaluate_and_report(Wrapped(model), data, va, te, args, dev, run_dir, ck.get("epoch"))
+        evaluate_and_report(Wrapped(model, y_mean, y_std, density), data, va, te, args, dev, run_dir, ck.get("epoch"))
         return
 
     opt = torch.optim.AdamW(
@@ -321,7 +230,7 @@ def main():
         steps_per_epoch = min(steps_per_epoch, args.limit_steps)
     total = steps_per_epoch * args.epochs
     warm = int(steps_per_epoch * args.warmup_epochs)
-    kcal_w = torch.tensor([9.0, 4.0, 4.0], device=dev)
+    kcal_w = torch.tensor(KCAL_PER_GRAM, device=dev)
     out_hw = hw(args.input_size)
     assert args.batch_size % args.accum == 0
     micro = args.batch_size // args.accum
@@ -363,7 +272,7 @@ def main():
                         p[:, 0] / y_std[0], kcal_from_macros / y_std[0], beta=0.05)
                 if grams is not None:
                     loss = loss + args.ingr_w * F.smooth_l1_loss(
-                        grams / 20.0, g_true / 20.0, beta=0.05, reduction="none").sum(1).mean()
+                        grams / INGR_SCALE_G, g_true / INGR_SCALE_G, beta=0.05, reduction="none").sum(1).mean()
                     derived = grams @ density
                     loss = loss + args.ingr_total_w * F.smooth_l1_loss(derived / y_std, y / y_std, beta=0.05)
                 (loss / args.accum).backward()
@@ -374,30 +283,26 @@ def main():
             step += 1
 
         train_loss = (run_loss / steps_per_epoch).item()
-        vp, vidx = predict(Wrapped(ema.model), data, va, args, dev, tta=False)
+        vp, vidx = predict(Wrapped(ema.model, y_mean, y_std, density), data, va, args, dev, tta=False)
         vm = metrics(blend(vp, 0.5), data.y[vidx])
         score = mean_pct(vm)
         dt = time.time() - t0
         flag = ""
         if score < best:
             best, best_epoch, flag = score, epoch, " *"
-            torch.save({"model": ema.model.state_dict(), "y_mean": y_mean.cpu().numpy(),
-                        "y_std": y_std.cpu().numpy(), "args": vars(args), "epoch": epoch},
-                       run_dir / "best.pt")
+            save_checkpoint(run_dir / "best.pt", ema.model, y_mean, y_std, args, epoch)
         print(f"ep {epoch:3d}  loss {train_loss:.4f}  val {score:.2f}%  [{fmt(vm)}]  {dt:.0f}s{flag}", flush=True)
         log.write(f"{epoch},{train_loss:.5f},{score:.3f}," + ",".join(f"{vm[n]['pct']:.3f}" for n in NAMES)
                   + f",{dt:.1f}\n")
         log.flush()
 
     if args.train_on_val:  # no clean val -> keep the final EMA weights
-        torch.save({"model": ema.model.state_dict(), "y_mean": y_mean.cpu().numpy(),
-                    "y_std": y_std.cpu().numpy(), "args": vars(args), "epoch": args.epochs - 1},
-                   run_dir / "best.pt")
+        save_checkpoint(run_dir / "best.pt", ema.model, y_mean, y_std, args, args.epochs - 1)
         best_epoch = args.epochs - 1
     ck = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=False)
     model.load_state_dict(ck["model"])
     print(f"best epoch {best_epoch} (val mean {best:.2f}%)")
-    evaluate_and_report(Wrapped(model), data, va, te, args, dev, run_dir, best_epoch)
+    evaluate_and_report(Wrapped(model, y_mean, y_std, density), data, va, te, args, dev, run_dir, best_epoch)
 
 
 def evaluate_and_report(model, data, va, te, args, dev, run_dir, epoch):

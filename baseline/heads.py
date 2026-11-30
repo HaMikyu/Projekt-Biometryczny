@@ -6,6 +6,15 @@ import torch
 import torch.nn as nn
 
 
+def tokens_to_grid(patches: torch.Tensor) -> torch.Tensor:
+    """[B, N, C] patch tokens of a square image -> [B, C, sqrt(N), sqrt(N)] feature map."""
+    b, n, c = patches.shape
+    h = w = int(math.sqrt(n))
+    if h * w != n:
+        raise ValueError(f"Patch count {n} is not a square grid")
+    return patches.transpose(1, 2).reshape(b, c, h, w)
+
+
 class DepthHead(nn.Module):
     def __init__(self, embed_dim: int):
         super().__init__()
@@ -27,12 +36,7 @@ class DepthHead(nn.Module):
         )
 
     def forward(self, patches: torch.Tensor) -> torch.Tensor:
-        b, n, c = patches.shape
-        h = w = int(math.sqrt(n))
-        if h * w != n:
-            raise ValueError(f"Patch count {n} is not a square grid")
-        x = patches.transpose(1, 2).reshape(b, c, h, w)
-        return self.decode(x)
+        return self.decode(tokens_to_grid(patches))
 
 
 class DepthEncoder(nn.Module):
@@ -55,15 +59,28 @@ class DepthEncoder(nn.Module):
         return self.net(depth)
 
 
-def _out_dim(task: str, num_outputs: int, num_classes: int) -> int:
-    if task == "regression":
-        return num_outputs
-    if task == "classification":
-        return num_outputs * num_classes
-    raise ValueError(f"Unknown task: {task}")
+class MacrosHead(nn.Module):
+    """Base of the macro heads: regression -> [B, num_outputs], classification -> [B, num_outputs, num_classes]."""
+
+    def __init__(self, task: str, num_outputs: int, num_classes: int):
+        super().__init__()
+        if task not in ("regression", "classification"):
+            raise ValueError(f"Unknown task: {task}")
+        self.task = task
+        self.num_outputs = num_outputs
+        self.num_classes = num_classes
+
+    @property
+    def out_dim(self) -> int:
+        return self.num_outputs * (self.num_classes if self.task == "classification" else 1)
+
+    def shape_output(self, out: torch.Tensor) -> torch.Tensor:
+        if self.task == "classification":
+            return out.view(-1, self.num_outputs, self.num_classes)
+        return out
 
 
-class MlpHead(nn.Module):
+class MlpHead(MacrosHead):
     def __init__(
         self,
         embed_dim: int,
@@ -73,11 +90,7 @@ class MlpHead(nn.Module):
         num_classes: int = 1,
         hidden: int = 256,
     ):
-        super().__init__()
-        self.task = task
-        self.num_outputs = num_outputs
-        self.num_classes = num_classes
-        out = _out_dim(task, num_outputs, num_classes)
+        super().__init__(task, num_outputs, num_classes)
         self.net = nn.Sequential(
             nn.Linear(embed_dim + depth_dim, hidden),
             nn.GELU(),
@@ -85,19 +98,16 @@ class MlpHead(nn.Module):
             nn.Linear(hidden, hidden),
             nn.GELU(),
             nn.Dropout(0.1),
-            nn.Linear(hidden, out),
+            nn.Linear(hidden, self.out_dim),
         )
 
     def forward(self, cls: torch.Tensor, patches: torch.Tensor, depth_feat: torch.Tensor):
         del patches
         x = torch.cat([cls, depth_feat], dim=-1)
-        out = self.net(x)
-        if self.task == "classification":
-            return out.view(-1, self.num_outputs, self.num_classes)
-        return out
+        return self.shape_output(self.net(x))
 
 
-class TransformerHead(nn.Module):
+class TransformerHead(MacrosHead):
     def __init__(
         self,
         embed_dim: int,
@@ -109,10 +119,7 @@ class TransformerHead(nn.Module):
         nhead: int = 4,
         layers: int = 2,
     ):
-        super().__init__()
-        self.task = task
-        self.num_outputs = num_outputs
-        self.num_classes = num_classes
+        super().__init__(task, num_outputs, num_classes)
         self.token_proj = nn.Linear(embed_dim, hidden)
         self.depth_token = nn.Linear(depth_dim, hidden)
         enc_layer = nn.TransformerEncoderLayer(
@@ -125,7 +132,7 @@ class TransformerHead(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=layers)
         self.norm = nn.LayerNorm(hidden)
-        self.fc = nn.Linear(hidden, _out_dim(task, num_outputs, num_classes))
+        self.fc = nn.Linear(hidden, self.out_dim)
 
     def forward(self, cls: torch.Tensor, patches: torch.Tensor, depth_feat: torch.Tensor):
         cls_tok = self.token_proj(cls).unsqueeze(1)
@@ -134,13 +141,10 @@ class TransformerHead(nn.Module):
         tokens = torch.cat([cls_tok, depth_tok, patch_tok], dim=1)
         tokens = self.encoder(tokens)
         pooled = self.norm(tokens[:, 0])
-        out = self.fc(pooled)
-        if self.task == "classification":
-            return out.view(-1, self.num_outputs, self.num_classes)
-        return out
+        return self.shape_output(self.fc(pooled))
 
 
-class CnnHead(nn.Module):
+class CnnHead(MacrosHead):
     def __init__(
         self,
         embed_dim: int,
@@ -150,10 +154,7 @@ class CnnHead(nn.Module):
         num_classes: int = 1,
         hidden: int = 128,
     ):
-        super().__init__()
-        self.task = task
-        self.num_outputs = num_outputs
-        self.num_classes = num_classes
+        super().__init__(task, num_outputs, num_classes)
         self.depth_map = nn.Sequential(
             nn.Linear(depth_dim, hidden),
             nn.GELU(),
@@ -169,22 +170,21 @@ class CnnHead(nn.Module):
             nn.Flatten(),
             nn.Linear(64 + hidden, 128),
             nn.GELU(),
-            nn.Linear(128, _out_dim(task, num_outputs, num_classes)),
+            nn.Linear(128, self.out_dim),
         )
 
     def forward(self, cls: torch.Tensor, patches: torch.Tensor, depth_feat: torch.Tensor):
         del cls
-        b, n, c = patches.shape
-        h = w = int(math.sqrt(n))
-        fmap = patches.transpose(1, 2).reshape(b, c, h, w)
+        fmap = tokens_to_grid(patches)
+        b, _, h, w = fmap.shape
         depth_ch = depth_feat.mean(dim=-1, keepdim=True).view(b, 1, 1, 1).expand(b, 1, h, w)
         x = torch.cat([fmap, depth_ch], dim=1)
         x = self.conv(x)
         d = self.depth_map(depth_feat)
-        out = self.fc(torch.cat([x.flatten(1), d], dim=-1))
-        if self.task == "classification":
-            return out.view(-1, self.num_outputs, self.num_classes)
-        return out
+        return self.shape_output(self.fc(torch.cat([x.flatten(1), d], dim=-1)))
+
+
+HEADS = {"mlp": MlpHead, "transformer": TransformerHead, "cnn": CnnHead}
 
 
 def build_macros_head(
@@ -195,11 +195,8 @@ def build_macros_head(
     num_outputs: int,
     num_classes: int,
 ) -> nn.Module:
-    name = name.lower()
-    if name == "mlp":
-        return MlpHead(embed_dim, depth_dim, task, num_outputs, num_classes)
-    if name == "transformer":
-        return TransformerHead(embed_dim, depth_dim, task, num_outputs, num_classes)
-    if name == "cnn":
-        return CnnHead(embed_dim, depth_dim, task, num_outputs, num_classes)
-    raise ValueError(f"Unknown head: {name}")
+    try:
+        cls = HEADS[name.lower()]
+    except KeyError:
+        raise ValueError(f"Unknown head: {name}") from None
+    return cls(embed_dim, depth_dim, task, num_outputs, num_classes)

@@ -2,8 +2,9 @@ import csv
 import os
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import torch
+
+from nutrition5k.config import IMAGENET_MEAN, IMAGENET_STD, MACRO_KEYS
 
 
 def parse_metadata_row(row):
@@ -142,14 +143,51 @@ def resolve_split_map(dish_ids_dir):
     return candidates[0]
 
 
+def build_samples(split_ids, images_root, labels=None, with_depth=False):
+    """One dict per usable dish: paths (+ depth path) and, given labels, its metadata targets.
+
+    Dishes missing from ``labels`` or without an RGB image are skipped; with ``with_depth``
+    dishes without a readable RGB + depth pair are skipped too.
+    """
+    samples = []
+    for dish_id in split_ids:
+        if labels is not None and dish_id not in labels:
+            continue
+        item = {"dish_id": dish_id, "image_path": find_overhead_image(images_root, dish_id)}
+        if item["image_path"] is None:
+            continue
+        if with_depth:
+            item["depth_path"] = find_overhead_depth(images_root, dish_id)
+            if item["depth_path"] is None:
+                continue
+            if not (is_readable_image(item["image_path"]) and is_readable_image(item["depth_path"])):
+                continue
+        if labels is not None:
+            lab = labels[dish_id]
+            for k in ("total_fat", "total_carb", "total_protein", "total_mass", "calories"):
+                item[k] = lab[k]
+        samples.append(item)
+    return samples
+
+
+def macro_target(item, predict_mass=False):
+    """fat, carb, protein (+ mass) of a sample as a float tensor."""
+    y = [item[k] for k in MACRO_KEYS]
+    if predict_mass:
+        y.append(item["total_mass"])
+    return torch.tensor(y, dtype=torch.float32)
+
+
 def denormalize_imagenet(img):
-    mean = torch.tensor([0.485, 0.456, 0.406], device=img.device).view(3, 1, 1)
-    std = torch.tensor([0.229, 0.224, 0.225], device=img.device).view(3, 1, 1)
+    mean = torch.tensor(IMAGENET_MEAN, device=img.device).view(3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=img.device).view(3, 1, 1)
     out = img * std + mean
     return out.clamp(0, 1)
 
 
 def show_batch_images(images, targets, dish_ids, n=4):
+    import matplotlib.pyplot as plt
+
     n = min(n, images.shape[0])
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 4.8))
     if n == 1:
